@@ -125,6 +125,9 @@ static int tiny_media_info(const char *path, char *json, size_t capacity)
         ret = avcodec_open2(decoder, avcodec_find_decoder(parameters->codec_id), NULL);
         if (ret < 0) goto done;
         // 音频可能比视频提前数秒开始；包数不能代表文件有效性，统一由截止时间限制探测。
+        // 部分 H.264 文件把 SPS/PPS 单独封成首包，解码器可能返回 INVALIDDATA。
+        // 只容忍首帧前有限次解码错误，保留读取失败、EOF 冲刷和总超时保护。
+        int invalid_budget = 8;
         while (!got_frame) {
             if (tiny_probe_interrupt(&deadline)) { ret = AVERROR_EXIT; goto done; }
             int draining = 0;
@@ -138,8 +141,16 @@ static int tiny_media_info(const char *path, char *json, size_t capacity)
                 ret = avcodec_send_packet(decoder, packet);
             } else { av_packet_unref(packet); continue; }
             av_packet_unref(packet);
+            if (!draining && ret == AVERROR_INVALIDDATA && invalid_budget > 0) {
+                --invalid_budget;
+                continue;
+            }
             if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) goto done;
             ret = avcodec_receive_frame(decoder, frame);
+            if (!draining && ret == AVERROR_INVALIDDATA && invalid_budget > 0) {
+                --invalid_budget;
+                continue;
+            }
             if (ret == 0) got_frame = 1;
             else if (ret == AVERROR_EOF || (draining && ret == AVERROR(EAGAIN))) {
                 ret = AVERROR_INVALIDDATA; goto done;
